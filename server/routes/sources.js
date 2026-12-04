@@ -1,10 +1,47 @@
 const express = require('express');
+const fs = require('fs/promises');
+const path = require('path');
 const router = express.Router();
 const { sources } = require('../db');
 const { getDb } = require('../db/sqlite');
 const xtreamApi = require('../services/xtreamApi');
 const syncService = require('../services/syncService');
 const m3uParser = require('../services/m3uParser');
+
+/**
+ * Save uploaded M3U file content to data/playlists and return a local:// reference.
+ */
+async function saveUploadedPlaylist(fileName, fileContent) {
+    if (typeof fileContent !== 'string' || !fileContent.trim()) {
+        throw new Error('Uploaded M3U file is empty');
+    }
+    await fs.mkdir(m3uParser.PLAYLISTS_DIR, { recursive: true });
+    const baseName = path.basename(fileName || 'playlist.m3u').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = baseName.endsWith('.m3u') || baseName.endsWith('.m3u8') ? baseName : `${baseName}.m3u`;
+    const storedName = `${Date.now()}-${safeName}`;
+    const targetPath = path.join(m3uParser.PLAYLISTS_DIR, storedName);
+    await fs.writeFile(targetPath, fileContent, 'utf8');
+    return `local://${storedName}`;
+}
+
+/**
+ * Remove a managed local:// playlist file if it exists.
+ */
+async function deleteLocalPlaylistIfManaged(sourceUrl) {
+    if (!sourceUrl || typeof sourceUrl !== 'string' || !sourceUrl.startsWith('local://')) {
+        return;
+    }
+    try {
+        const filePath = m3uParser.resolveLocalPath(sourceUrl);
+        if (filePath) {
+            await fs.unlink(filePath);
+        }
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            console.warn('[Source] Failed to remove local playlist file:', err.message);
+        }
+    }
+}
 
 // Get all sources
 router.get('/', async (req, res) => {
@@ -63,17 +100,22 @@ router.get('/:id', async (req, res) => {
 // Create source
 router.post('/', async (req, res) => {
     try {
-        const { type, name, url, username, password } = req.body;
+        const { type, name, url, username, password, fileContent, fileName } = req.body;
 
-        if (!type || !name || !url) {
-            return res.status(400).json({ error: 'Type, name, and URL are required' });
+        if (!type || !name || (!url && !(type === 'm3u' && fileContent))) {
+            return res.status(400).json({ error: 'Type, name, and URL or file are required' });
         }
 
         if (!['xtream', 'm3u', 'epg'].includes(type)) {
             return res.status(400).json({ error: 'Invalid source type' });
         }
 
-        const source = await sources.create({ type, name, url, username, password });
+        let resolvedUrl = url;
+        if (type === 'm3u' && fileContent) {
+            resolvedUrl = await saveUploadedPlaylist(fileName, fileContent);
+        }
+
+        const source = await sources.create({ type, name, url: resolvedUrl, username, password });
         // Trigger Sync
         syncService.syncSource(source.id).catch(console.error);
         res.status(201).json(source);
@@ -91,13 +133,23 @@ router.put('/:id', async (req, res) => {
             return res.status(404).json({ error: 'Source not found' });
         }
 
-        const { name, url, username, password } = req.body;
+        const { name, url, username, password, fileContent, fileName } = req.body;
+        let nextUrl = url || existing.url;
+        if (existing.type === 'm3u' && fileContent) {
+            nextUrl = await saveUploadedPlaylist(fileName, fileContent);
+        }
+
         const updated = await sources.update(req.params.id, {
             name: name || existing.name,
-            url: url || existing.url,
+            url: nextUrl,
             username: username !== undefined ? username : existing.username,
             password: password !== undefined ? password : existing.password
         });
+
+        if (nextUrl !== existing.url) {
+            await deleteLocalPlaylistIfManaged(existing.url);
+        }
+
         // Trigger Sync (if critical fields changed? safely just trigger it)
         syncService.syncSource(parseInt(req.params.id)).catch(console.error);
         res.json(updated);
@@ -132,6 +184,7 @@ router.delete('/:id', async (req, res) => {
 
         // Delete source config and related hidden items (favorites handled by db.js)
         await sources.delete(sourceId);
+        await deleteLocalPlaylistIfManaged(existing.url);
 
         res.json({ success: true });
     } catch (err) {
@@ -189,9 +242,7 @@ router.post('/:id/test', async (req, res) => {
             const result = await xtreamApi.authenticate(source.url, source.username, source.password);
             res.json({ success: true, data: result });
         } else if (source.type === 'm3u') {
-            const response = await fetch(source.url);
-            const text = await response.text();
-            const isValid = text.includes('#EXTM3U');
+            const isValid = await m3uParser.validateM3u(source.url);
             res.json({ success: isValid, message: isValid ? 'Valid M3U playlist' : 'Invalid M3U format' });
         } else if (source.type === 'epg') {
             const response = await fetch(source.url);
@@ -208,13 +259,13 @@ router.post('/:id/test', async (req, res) => {
 // Estimate M3U playlist size (for large playlist warning)
 const M3U_LARGE_THRESHOLD = 50000;
 
-// Estimate by URL (for new sources before creation)
+// Estimate by URL or uploaded file content (for new sources before creation)
 router.post('/estimate', async (req, res) => {
     try {
-        const { url, type } = req.body;
+        const { url, type, fileContent } = req.body;
 
-        if (!url) {
-            return res.status(400).json({ error: 'URL is required' });
+        if (!url && !fileContent) {
+            return res.status(400).json({ error: 'URL or fileContent is required' });
         }
 
         // Only M3U sources need estimation
@@ -222,8 +273,10 @@ router.post('/estimate', async (req, res) => {
             return res.json({ count: 0, needsWarning: false, threshold: M3U_LARGE_THRESHOLD });
         }
 
-        console.log(`[Sources] Estimating M3U size for URL...`);
-        const count = await m3uParser.countEntries(url);
+        console.log(`[Sources] Estimating M3U size...`);
+        const count = fileContent
+            ? m3uParser.countEntriesFromText(fileContent)
+            : await m3uParser.countEntries(url);
         console.log(`[Sources] M3U estimate: ${count} entries`);
 
         res.json({

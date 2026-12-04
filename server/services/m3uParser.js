@@ -3,8 +3,74 @@
  * Parses EXTM3U format playlists and extracts channel information line-by-line
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const readline = require('readline');
 const { Readable } = require('stream');
+const { fileURLToPath } = require('url');
+
+const PLAYLISTS_DIR = path.resolve(__dirname, '..', '..', 'data', 'playlists');
+
+/**
+ * Resolve a local M3U reference (`local://...`, `file://...`, or filesystem path)
+ * to an absolute file path, or return null if the input is an HTTP(S) URL.
+ * @param {string} sourceUrl
+ * @returns {string|null}
+ */
+function resolveLocalPath(sourceUrl) {
+    if (!sourceUrl || typeof sourceUrl !== 'string') return null;
+    const trimmed = sourceUrl.trim();
+
+    if (/^https?:\/\//i.test(trimmed)) {
+        return null;
+    }
+
+    if (trimmed.startsWith('local://')) {
+        const filename = path.basename(trimmed.slice('local://'.length));
+        if (!filename || filename === '.' || filename === '..') {
+            throw new Error('Invalid local playlist reference');
+        }
+        return path.join(PLAYLISTS_DIR, filename);
+    }
+
+    if (trimmed.startsWith('file://')) {
+        return fileURLToPath(trimmed);
+    }
+
+    if (trimmed === '~' || trimmed.startsWith('~/')) {
+        return path.join(os.homedir(), trimmed.slice(2));
+    }
+
+    return path.resolve(trimmed);
+}
+
+/**
+ * Open a Node.js Readable stream for either an HTTP(S) URL or a local file.
+ * @param {string} sourceUrl
+ * @param {Object} [fetchOptions]
+ * @returns {Promise<Readable>}
+ */
+async function openM3uStream(sourceUrl, fetchOptions = {}) {
+    const localPath = resolveLocalPath(sourceUrl);
+    if (localPath) {
+        await fs.promises.access(localPath, fs.constants.R_OK);
+        return fs.createReadStream(localPath, { encoding: 'utf8' });
+    }
+
+    const response = await fetch(sourceUrl, fetchOptions);
+    if (!response.ok) {
+        throw new Error(`Failed to fetch M3U: ${response.status} ${response.statusText}`);
+    }
+
+    if (response.body && typeof response.body.pipe === 'function') {
+        return response.body;
+    }
+    if (response.body) {
+        return Readable.fromWeb(response.body);
+    }
+    return Readable.from([]);
+}
 
 /**
  * Generate a simple stable ID from name and group
@@ -155,23 +221,7 @@ async function parse(input) {
  * @returns {Promise<{ channels: Array, groups: Array }>}
  */
 async function fetchAndParse(url) {
-    const response = await fetch(url);
-    if (!response.ok) {
-        throw new Error(`Failed to fetch M3U: ${response.status} ${response.statusText}`);
-    }
-
-    // Check if body is a Node.js stream (undici/node-fetch) or web stream
-    let stream;
-    if (response.body && typeof response.body.pipe === 'function') {
-        stream = response.body;
-    } else if (response.body) {
-        // Convert Web Stream to Node Readable for readline
-        stream = Readable.fromWeb(response.body);
-    } else {
-        // Fallback for empty body
-        stream = Readable.from([]);
-    }
-
+    const stream = await openM3uStream(url);
     return parse(stream);
 }
 
@@ -254,48 +304,39 @@ async function* parseStreaming(input, batchSize = 500) {
  * @yields {{ channels: Array, groups: Set, isLast: boolean }}
  */
 async function* fetchAndParseStreaming(url, batchSize = 500) {
-    const response = await fetch(url);
-    if (!response.ok) {
-        throw new Error(`Failed to fetch M3U: ${response.status} ${response.statusText}`);
-    }
-
-    let stream;
-    if (response.body && typeof response.body.pipe === 'function') {
-        stream = response.body;
-    } else if (response.body) {
-        stream = Readable.fromWeb(response.body);
-    } else {
-        stream = Readable.from([]);
-    }
-
+    const stream = await openM3uStream(url);
     yield* parseStreaming(stream, batchSize);
 }
 
 /**
+ * Count #EXTINF entries from raw M3U text.
+ * @param {string} text
+ * @returns {number}
+ */
+function countEntriesFromText(text) {
+    if (!text || typeof text !== 'string') return 0;
+    let count = 0;
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+        if (line.startsWith('#EXTINF:')) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/**
  * Fast count of entries in an M3U playlist (for size estimation)
- * Streams the file and counts #EXTINF lines without full parsing
- * @param {string} url - URL of the M3U playlist
+ * Streams the file or URL and counts #EXTINF lines without full parsing
+ * @param {string} url - URL or local path of the M3U playlist
  * @returns {Promise<number>} Number of entries
  */
 async function countEntries(url) {
-    const response = await fetch(url, {
+    const stream = await openM3uStream(url, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
     });
-
-    if (!response.ok) {
-        throw new Error(`Failed to fetch playlist: ${response.status}`);
-    }
-
-    let stream;
-    if (response.body && typeof response.body.pipe === 'function') {
-        stream = response.body;
-    } else if (response.body) {
-        stream = Readable.fromWeb(response.body);
-    } else {
-        return 0;
-    }
 
     return new Promise((resolve, reject) => {
         let count = 0;
@@ -312,5 +353,41 @@ async function countEntries(url) {
     });
 }
 
-module.exports = { parse, parseExtinf, fetchAndParse, parseStreaming, fetchAndParseStreaming, countEntries };
+/**
+ * Validate whether an M3U URL or local file contains an #EXTM3U header.
+ * @param {string} url
+ * @returns {Promise<boolean>}
+ */
+async function validateM3u(url) {
+    const stream = await openM3uStream(url);
+    return new Promise((resolve, reject) => {
+        let found = false;
+        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+        rl.on('line', (line) => {
+            if (line.includes('#EXTM3U')) {
+                found = true;
+                rl.close();
+                stream.destroy();
+            }
+        });
+        rl.on('close', () => resolve(found));
+        rl.on('error', (err) => {
+            if (found) resolve(true);
+            else reject(err);
+        });
+    });
+}
+
+module.exports = {
+    PLAYLISTS_DIR,
+    resolveLocalPath,
+    parse,
+    parseExtinf,
+    fetchAndParse,
+    parseStreaming,
+    fetchAndParseStreaming,
+    countEntries,
+    countEntriesFromText,
+    validateM3u
+};
 

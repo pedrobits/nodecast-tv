@@ -61,7 +61,7 @@ const API = {
         sync: (id) => API.request('POST', `/sources/${id}/sync`), // Manual sync
         getStatus: () => API.request('GET', '/sources/status'), // Get all statuses
         estimate: (id) => API.request('GET', `/sources/${id}/estimate`), // Estimate M3U size
-        estimateByUrl: (url, type) => API.request('POST', '/sources/estimate', { url, type }), // Estimate by URL (before creation)
+        estimateByUrl: (url, type, fileContent = null) => API.request('POST', '/sources/estimate', { url, type, fileContent }), // Estimate by URL or file content (before creation)
     },
 
     // Channels (hidden items)

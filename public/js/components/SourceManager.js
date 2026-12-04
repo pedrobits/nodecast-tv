@@ -175,6 +175,7 @@ class SourceManager {
         title.textContent = titles[type];
 
         body.innerHTML = this.getSourceForm(type);
+        this.bindM3uSourceModeHandlers(type);
 
         footer.innerHTML = `
       <button class="btn btn-secondary" id="modal-cancel">Cancel</button>
@@ -203,6 +204,7 @@ class SourceManager {
 
             title.textContent = `Edit ${type.toUpperCase()} Source`;
             body.innerHTML = this.getSourceForm(type, source);
+            this.bindM3uSourceModeHandlers(type);
 
             footer.innerHTML = `
         <button class="btn btn-secondary" id="modal-cancel">Cancel</button>
@@ -255,7 +257,62 @@ class SourceManager {
       `;
         }
 
+        if (type === 'm3u') {
+            const isLocal = Boolean(source.url && source.url.startsWith('local://'));
+            const currentLocalLabel = isLocal ? source.url.replace('local://', '') : '';
+            return `
+        ${nameField}
+        <div class="form-group">
+          <label for="m3u-input-mode">Source Type</label>
+          <select id="m3u-input-mode" class="form-input">
+            <option value="url" ${!isLocal ? 'selected' : ''}>URL (HTTP/HTTPS or local path)</option>
+            <option value="file" ${isLocal ? 'selected' : ''}>Upload File (.m3u / .m3u8)</option>
+          </select>
+        </div>
+        <div class="form-group" id="m3u-url-group" style="${isLocal ? 'display:none;' : ''}">
+          <label for="source-url">URL</label>
+          <input type="text" id="source-url" class="form-input" 
+                 placeholder="https://example.com/playlist.m3u" 
+                 value="${!isLocal ? (source.url || '') : ''}">
+        </div>
+        <div class="form-group" id="m3u-file-group" style="${isLocal ? '' : 'display:none;'}">
+          <label for="source-file">M3U File</label>
+          <input type="file" id="source-file" class="form-input" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl">
+          ${isLocal ? `<p class="hint" style="margin-top:6px;">Current file: ${currentLocalLabel} (choose a new file to replace)</p>` : ''}
+        </div>
+      `;
+        }
+
         return nameField + urlField;
+    }
+
+    /**
+     * Wire up M3U URL / File mode switching in the source modal
+     */
+    bindM3uSourceModeHandlers(type) {
+        if (type !== 'm3u') return;
+        const modeSelect = document.getElementById('m3u-input-mode');
+        const urlGroup = document.getElementById('m3u-url-group');
+        const fileGroup = document.getElementById('m3u-file-group');
+        const fileInput = document.getElementById('source-file');
+        const nameInput = document.getElementById('source-name');
+
+        if (!modeSelect || !urlGroup || !fileGroup) return;
+
+        modeSelect.addEventListener('change', () => {
+            const isFile = modeSelect.value === 'file';
+            urlGroup.style.display = isFile ? 'none' : '';
+            fileGroup.style.display = isFile ? '' : 'none';
+        });
+
+        if (fileInput && nameInput) {
+            fileInput.addEventListener('change', () => {
+                const file = fileInput.files?.[0];
+                if (file && !nameInput.value.trim()) {
+                    nameInput.value = file.name.replace(/\.(m3u8?)$/i, '');
+                }
+            });
+        }
     }
 
     /**
@@ -263,20 +320,30 @@ class SourceManager {
      */
     async saveNewSource(type) {
         const name = document.getElementById('source-name').value.trim();
-        const url = document.getElementById('source-url').value.trim();
+        const mode = document.getElementById('m3u-input-mode')?.value || 'url';
+        const url = document.getElementById('source-url')?.value.trim() || '';
+        const file = document.getElementById('source-file')?.files?.[0] || null;
         const username = document.getElementById('source-username')?.value.trim() || null;
         const password = document.getElementById('source-password')?.value.trim() || null;
 
-        if (!name || !url) {
-            alert('Name and URL are required');
+        const isM3uFile = type === 'm3u' && mode === 'file';
+        if (!name || (!isM3uFile && !url) || (isM3uFile && !file)) {
+            alert(isM3uFile ? 'Name and M3U file are required' : 'Name and URL are required');
             return;
         }
 
         try {
+            let fileContent = null;
+            let fileName = null;
+            if (isM3uFile) {
+                fileContent = await file.text();
+                fileName = file.name;
+            }
+
             // Check M3U size before creating (large playlist warning)
             if (type === 'm3u') {
                 try {
-                    const estimate = await API.sources.estimateByUrl(url, type);
+                    const estimate = await API.sources.estimateByUrl(isM3uFile ? null : url, type, fileContent);
                     if (estimate.needsWarning) {
                         const proceed = await this.showWarningModal({
                             title: '⚠️ Large Playlist Warning',
@@ -295,7 +362,15 @@ class SourceManager {
                 }
             }
 
-            await API.sources.create({ type, name, url, username, password });
+            await API.sources.create({
+                type,
+                name,
+                url: isM3uFile ? null : url,
+                username,
+                password,
+                fileContent,
+                fileName
+            });
             document.getElementById('modal').classList.remove('active');
             await this.loadSources();
 
@@ -314,17 +389,28 @@ class SourceManager {
      */
     async updateSource(id, type) {
         const name = document.getElementById('source-name').value.trim();
-        const url = document.getElementById('source-url').value.trim();
+        const mode = document.getElementById('m3u-input-mode')?.value || 'url';
+        const url = document.getElementById('source-url')?.value.trim() || '';
+        const file = document.getElementById('source-file')?.files?.[0] || null;
         const username = document.getElementById('source-username')?.value.trim();
         const password = document.getElementById('source-password')?.value.trim();
 
-        if (!name || !url) {
+        const isM3uFile = type === 'm3u' && mode === 'file';
+        if (!name || (!isM3uFile && !url)) {
             alert('Name and URL are required');
             return;
         }
 
         try {
-            const data = { name, url };
+            const data = { name };
+            if (isM3uFile) {
+                if (file) {
+                    data.fileContent = await file.text();
+                    data.fileName = file.name;
+                }
+            } else {
+                data.url = url;
+            }
             if (type === 'xtream') {
                 data.username = username;
                 if (password) data.password = password;
