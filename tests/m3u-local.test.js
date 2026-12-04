@@ -126,4 +126,21 @@ test('sources API supports M3U file upload, estimate, test, and cleanup on delet
     const delRes = await fetch(`${baseUrl}/${created.id}`, { method: 'DELETE' });
     assert.equal(delRes.status, 200);
     await assert.rejects(() => fs.access(savedPath));
+
+    // Stream upload via /upload-m3u
+    const streamRes = await fetch(`${baseUrl}/upload-m3u`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-File-Name': encodeURIComponent('tv_channels_983271103_plus.m3u')
+        },
+        body: SAMPLE_M3U
+    });
+    assert.equal(streamRes.status, 201);
+    const streamBody = await streamRes.json();
+    assert.ok(streamBody.url.startsWith('local://'));
+    assert.equal(streamBody.size, Buffer.byteLength(SAMPLE_M3U, 'utf8'));
+    const streamedPath = m3uParser.resolveLocalPath(streamBody.url);
+    assert.equal(await fs.readFile(streamedPath, 'utf8'), SAMPLE_M3U);
+    await fs.unlink(streamedPath);
 });

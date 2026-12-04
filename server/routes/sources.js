@@ -1,12 +1,23 @@
 const express = require('express');
+const fsSync = require('fs');
 const fs = require('fs/promises');
 const path = require('path');
+const { pipeline } = require('stream/promises');
 const router = express.Router();
 const { sources } = require('../db');
 const { getDb } = require('../db/sqlite');
 const xtreamApi = require('../services/xtreamApi');
 const syncService = require('../services/syncService');
 const m3uParser = require('../services/m3uParser');
+
+/**
+ * Generate a safe unique filename inside PLAYLISTS_DIR.
+ */
+function buildManagedPlaylistName(fileName) {
+    const baseName = path.basename(fileName || 'playlist.m3u').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = baseName.endsWith('.m3u') || baseName.endsWith('.m3u8') ? baseName : `${baseName}.m3u`;
+    return `${Date.now()}-${safeName}`;
+}
 
 /**
  * Save uploaded M3U file content to data/playlists and return a local:// reference.
@@ -16,9 +27,7 @@ async function saveUploadedPlaylist(fileName, fileContent) {
         throw new Error('Uploaded M3U file is empty');
     }
     await fs.mkdir(m3uParser.PLAYLISTS_DIR, { recursive: true });
-    const baseName = path.basename(fileName || 'playlist.m3u').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const safeName = baseName.endsWith('.m3u') || baseName.endsWith('.m3u8') ? baseName : `${baseName}.m3u`;
-    const storedName = `${Date.now()}-${safeName}`;
+    const storedName = buildManagedPlaylistName(fileName);
     const targetPath = path.join(m3uParser.PLAYLISTS_DIR, storedName);
     await fs.writeFile(targetPath, fileContent, 'utf8');
     return `local://${storedName}`;
@@ -94,6 +103,31 @@ router.get('/:id', async (req, res) => {
     } catch (err) {
         console.error('Error getting source:', err);
         res.status(500).json({ error: 'Failed to get source' });
+    }
+});
+
+// Stream-upload an M3U file directly to data/playlists (handles large 100MB+ files without JSON limits)
+router.post('/upload-m3u', async (req, res) => {
+    try {
+        const rawName = req.headers['x-file-name']
+            ? decodeURIComponent(String(req.headers['x-file-name']))
+            : 'playlist.m3u';
+        await fs.mkdir(m3uParser.PLAYLISTS_DIR, { recursive: true });
+        const storedName = buildManagedPlaylistName(rawName);
+        const targetPath = path.join(m3uParser.PLAYLISTS_DIR, storedName);
+
+        await pipeline(req, fsSync.createWriteStream(targetPath));
+
+        const stat = await fs.stat(targetPath);
+        if (stat.size === 0) {
+            await fs.unlink(targetPath).catch(() => {});
+            return res.status(400).json({ error: 'Uploaded M3U file is empty' });
+        }
+
+        res.status(201).json({ url: `local://${storedName}`, size: stat.size });
+    } catch (err) {
+        console.error('Error streaming M3U upload:', err);
+        res.status(500).json({ error: 'Failed to upload M3U file' });
     }
 });
 

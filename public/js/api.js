@@ -62,6 +62,31 @@ const API = {
         getStatus: () => API.request('GET', '/sources/status'), // Get all statuses
         estimate: (id) => API.request('GET', `/sources/${id}/estimate`), // Estimate M3U size
         estimateByUrl: (url, type, fileContent = null) => API.request('POST', '/sources/estimate', { url, type, fileContent }), // Estimate by URL or file content (before creation)
+        uploadM3uFile: async (file) => {
+            const headers = {
+                'Content-Type': 'application/octet-stream',
+                'X-File-Name': encodeURIComponent(file.name || 'playlist.m3u')
+            };
+            const token = localStorage.getItem('authToken');
+            if (token) {
+                headers['Authorization'] = `Bearer ${token}`;
+            }
+            const response = await fetch('/api/sources/upload-m3u', {
+                method: 'POST',
+                headers,
+                body: file
+            });
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                if (response.status === 401) {
+                    localStorage.removeItem('authToken');
+                    window.location.href = '/login.html';
+                    return;
+                }
+                throw new Error(result.error || `Server responded with ${response.status}`);
+            }
+            return result;
+        }
     },
 
     // Channels (hidden items)

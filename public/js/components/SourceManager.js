@@ -316,6 +316,21 @@ class SourceManager {
     }
 
     /**
+     * Count #EXTINF entries in a local File without sending it to /estimate
+     */
+    async countEntriesInFile(file) {
+        const text = await file.text();
+        let count = 0;
+        let idx = -1;
+        while ((idx = text.indexOf('#EXTINF:', idx + 1)) !== -1) {
+            if (idx === 0 || text.charCodeAt(idx - 1) === 10 || text.charCodeAt(idx - 1) === 13) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
      * Save new source
      */
     async saveNewSource(type) {
@@ -332,22 +347,24 @@ class SourceManager {
             return;
         }
 
-        try {
-            let fileContent = null;
-            let fileName = null;
-            if (isM3uFile) {
-                fileContent = await file.text();
-                fileName = file.name;
-            }
+        const saveBtn = document.getElementById('modal-save');
+        const originalBtnText = saveBtn ? saveBtn.textContent : 'Add Source';
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = isM3uFile ? 'Uploading...' : 'Saving...';
+        }
 
+        try {
             // Check M3U size before creating (large playlist warning)
             if (type === 'm3u') {
                 try {
-                    const estimate = await API.sources.estimateByUrl(isM3uFile ? null : url, type, fileContent);
-                    if (estimate.needsWarning) {
+                    const count = isM3uFile
+                        ? await this.countEntriesInFile(file)
+                        : (await API.sources.estimateByUrl(url, type)).count;
+                    if (count > 50000) {
                         const proceed = await this.showWarningModal({
                             title: '⚠️ Large Playlist Warning',
-                            message: `This playlist contains <strong>${estimate.count.toLocaleString()}</strong> channels.`,
+                            message: `This playlist contains <strong>${count.toLocaleString()}</strong> channels.`,
                             details: `Syncing may take several minutes and app performance may be impacted with large playlists.<br><br>Consider using a filtered M3U from your provider to include only channels you actually watch.`,
                             proceedText: 'Proceed Anyway',
                             cancelText: 'Cancel'
@@ -362,14 +379,18 @@ class SourceManager {
                 }
             }
 
+            let resolvedUrl = url;
+            if (isM3uFile) {
+                const uploaded = await API.sources.uploadM3uFile(file);
+                resolvedUrl = uploaded.url;
+            }
+
             await API.sources.create({
                 type,
                 name,
-                url: isM3uFile ? null : url,
+                url: resolvedUrl,
                 username,
-                password,
-                fileContent,
-                fileName
+                password
             });
             document.getElementById('modal').classList.remove('active');
             await this.loadSources();
@@ -381,6 +402,11 @@ class SourceManager {
             }
         } catch (err) {
             alert('Error adding source: ' + err.message);
+        } finally {
+            if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.textContent = originalBtnText;
+            }
         }
     }
 
@@ -401,12 +427,19 @@ class SourceManager {
             return;
         }
 
+        const saveBtn = document.getElementById('modal-save');
+        const originalBtnText = saveBtn ? saveBtn.textContent : 'Save Changes';
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = isM3uFile && file ? 'Uploading...' : 'Saving...';
+        }
+
         try {
             const data = { name };
             if (isM3uFile) {
                 if (file) {
-                    data.fileContent = await file.text();
-                    data.fileName = file.name;
+                    const uploaded = await API.sources.uploadM3uFile(file);
+                    data.url = uploaded.url;
                 }
             } else {
                 data.url = url;
@@ -421,6 +454,11 @@ class SourceManager {
             await this.loadSources();
         } catch (err) {
             alert('Error updating source: ' + err.message);
+        } finally {
+            if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.textContent = originalBtnText;
+            }
         }
     }
 
